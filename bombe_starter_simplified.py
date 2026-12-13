@@ -1,237 +1,197 @@
-"""Phase 2 STUDENT STARTER: simplified, Bombe-inspired Enigma cryptanalysis.
+"""Student starter: simplified Bombe-inspired cryptanalysis (Phase 2).
 
-Uses the historical Enigma I rotor wirings and Phase 1's *simplified* model:
-all rings fixed at A, three rotors I/II/III, Reflector B, correct double-stepping.
-
-Important historical distinction: this is a SOFTWARE TEACHING MODEL, not an
-accurate electrical/emulation model of a Turing-Welchman Bombe. In particular
-its full-stepping rotor core and partial plugboard propagation are pedagogical
-choices. A returned stop is a HYPOTHESIS, not a proven complete Enigma key.
-
-Complete TODOs 1-7. This depends on your COMPLETED Phase 1 starter module.
-
-Run public tests:
-    python -m unittest -v test_bombe_public_simplified.py
-
-Examples in docstrings describe expected results and may fail until TODOs
-have been completed. Python 3.10+; standard library only.
+Uses the Phase 1 Enigma simulator (all ring settings fixed at A) to explore
+crib alignment, menu graphs, and plugboard constraint propagation.
+Only Python 3.10+ and its standard library are needed.
 """
-from __future__ import annotations
 
-from collections import Counter
-from itertools import permutations, product
+from collections import deque
+from itertools import permutations
+from enigma import ALPHABET, REFLECTOR_B, ROTOR_SPECS, Reflector, Rotor, make_machine
 
-from enigma_starter_simplified import (
-    ALPHABET, ROTOR_SPECS, REFLECTOR_B,
-    Rotor, Reflector, make_machine,
-)
+ALL_LETTERS = frozenset(ALPHABET)
 
 
-def normalize(text: str) -> str:
-    """Uppercase and keep ASCII A-Z only.
-
-    >>> normalize('Weather report: 06:30!')
-    'WEATHERREPORT'
-    """
+def _clean_letters(text):
+    """Normalize text to uppercase A-Z letters only."""
     if not isinstance(text, str):
-        raise ValueError('Expected text')
-    return ''.join(c for c in text.upper() if c in ALPHABET)
+        raise ValueError("Expected a text string")
+    return "".join(ch for ch in text.upper() if ch in ALPHABET)
 
 
-def crib_alignments(ciphertext: str, crib: str) -> list[int]:
-    """Return zero-based crib offsets without a same-letter collision.
+def crib_alignments(ciphertext, crib):
+    """Return every start offset where ``crib`` has no self-encryptions."""
+    # TODO 1
+    if not isinstance(ciphertext, str) or not isinstance(crib, str):
+        raise ValueError("Ciphertext and crib must be strings")
+    cipher = _clean_letters(ciphertext)
+    plain = _clean_letters(crib)
+    if not plain or len(plain) > len(cipher):
+        raise ValueError("Crib must be non-empty and no longer than ciphertext")
 
-    >>> crib_alignments('QAXD', 'AB')
-    [0, 2]
-    >>> crib_alignments('AXYZ', 'A')
-    [1, 2, 3]
-    """
-    # TODO 1: Slide the crib over the ciphertext. Discard every offset
-    # with any plaintext/ciphertext letter collision (Enigma never
-    # enciphers a letter to itself). Return sorted zero-based offsets.
-    raise NotImplementedError('TODO 1: crib_alignments')
+    valid_offsets = []
+    for offset in range(len(cipher) - len(plain) + 1):
+        if all(cipher[offset + i] != plain[i] for i in range(len(plain))):
+            valid_offsets.append(offset)
+    return valid_offsets
 
 
 class CribMenu:
-    """A crib aligned against intercepted ciphertext, stored as letter edges.
+    """Undirected multigraph connecting crib letters to ciphertext letters."""
 
-    Each edge is (absolute_message_index, plaintext_letter, ciphertext_letter).
-    The graph links plaintext and ciphertext letters, but edge labels preserve
-    message position because each position has a DIFFERENT rotor permutation.
+    def __init__(self, ciphertext, crib, offset):
+        """Build the crib-ciphertext menu at one alignment offset."""
+        if not isinstance(ciphertext, str) or not isinstance(crib, str):
+            raise ValueError("Ciphertext and crib must be strings")
+        cipher = _clean_letters(ciphertext)
+        plain = _clean_letters(crib)
+        if not plain:
+            raise ValueError("Crib must be non-empty")
+        if not isinstance(offset, int) or isinstance(offset, bool) or not (0 <= offset <= len(cipher) - len(plain)):
+            raise ValueError("Offset out of range")
 
-    >>> m = CribMenu('QAZB', 'HI', 1)
-    >>> m.edges
-    ((1, 'H', 'A'), (2, 'I', 'Z'))
-    """
-    def __init__(self, ciphertext: str, crib: str, offset: int):
-        self._ciphertext = normalize(ciphertext)
-        self._crib = normalize(crib)
-        if not self._crib:
-            raise ValueError('Crib must contain letters')
-        if not isinstance(offset, int) or offset not in crib_alignments(self._ciphertext, self._crib):
-            raise ValueError('Offset out of bounds or self-encryption collision')
+        self._ciphertext = cipher
+        self._crib = plain
         self._offset = offset
-        self._edges = tuple((offset+j, p, c)
-                            for j, (p, c) in enumerate(zip(self._crib, self._ciphertext[offset:offset+len(self._crib)])))
+        edges = []
+        adj = {ch: [] for ch in ALPHABET}
+
+        for i, p_ch in enumerate(plain):
+            c_ch = cipher[offset + i]
+            if p_ch == c_ch:
+                raise ValueError(f"Self-encryption at crib index {i}: {p_ch} -> {c_ch}")
+            step = offset + i
+            edges.append((step, p_ch, c_ch))
+            adj[p_ch].append((step, c_ch))
+            adj[c_ch].append((step, p_ch))
+
+        self._edges = tuple(edges)
+        self._adj = {ch: tuple(neighbors) for ch, neighbors in adj.items()}
 
     @property
-    def offset(self) -> int:
+    def offset(self):
+        """Starting index of the crib inside the cleaned ciphertext."""
         return self._offset
 
     @property
-    def edges(self) -> tuple[tuple[int, str, str], ...]:
+    def edges(self):
+        """Tuple of (ciphertext_index, crib_letter, cipher_letter) links."""
         return self._edges
 
-    @property
-    def crib(self) -> str:
-        return self._crib
+    def neighbors(self, letter):
+        """Return tuple of (ciphertext_index, other_letter) adjacent to letter."""
+        if not isinstance(letter, str) or len(letter) != 1 or letter.upper() not in ALPHABET:
+            raise ValueError("Expected one A-Z letter")
+        return self._adj[letter.upper()]
 
-    def degrees(self) -> dict[str, int]:
-        """Count incident edges; a repeated letter may make a useful test letter."""
-        # TODO 2: Return the incident edge count for each letter.
-        raise NotImplementedError('TODO 2: CribMenu.degrees')
+    def degrees(self):
+        """Return dict mapping active menu letters to their edge degree."""
+        # TODO 2
+        return {ch: len(neighbors) for ch, neighbors in self._adj.items() if neighbors}
 
-    def suggested_test_letter(self) -> str:
-        """Choose a frequently occurring letter in the menu (ties alphabetical)."""
-        # TODO 2: Prefer the highest-degree letter; alphabetically on ties.
-        raise NotImplementedError('TODO 2: suggested_test_letter')
-
-
-def _core_tables(order: tuple[str, str, str], positions: str, last_index: int) -> list[tuple[int, ...]]:
-    """Compute electrical core permutation for *every* absolute message index.
-
-    No plugboard. Rotor stepping occurs once BEFORE each table is sampled.
-    It reuses Phase 1's public Rotor interface, not private machine fields.
-    """
-    # TODO 4: Construct three Phase 1 Rotor objects and a Reflector.
-    # For i in range(last_index + 1):
-    #   * check notch states BEFORE movement
-    #   * advance the necessary rotors
-    #   * for every contact x=0..25, calculate rotor-only transformation
-    #     R_i(x) using forward rotor trip, reflector, backward rotor trip
-    # Return a list of length last_index+1, each a tuple of 26 indices.
-    raise NotImplementedError('TODO 4: _core_tables')
-
-
-def _assign(mapping: dict[str, str], a: str, b: str) -> bool:
-    """Try to extend an involution with a <-> b; raise on contradiction."""
-    if mapping.get(a, b) != b or mapping.get(b, a) != a:
-        raise ValueError('Contradictory plugboard assignment')
-    changed = (a not in mapping or b not in mapping)
-    mapping[a] = b
-    mapping[b] = a
-    return changed
-
-
-def _pair_count(mapping: dict[str, str]) -> int:
-    return sum(a < b for a, b in mapping.items())
+    def suggested_test_letter(self):
+        """Return highest-degree menu letter, breaking ties alphabetically."""
+        # TODO 2
+        deg = self.degrees()
+        if not deg:
+            raise ValueError("Menu has no active letters")
+        return min(deg.keys(), key=lambda ch: (-deg[ch], ch))
 
 
 class BombeSimulator:
-    """Search rotor settings and propagate crib-derived plugboard constraints.
+    """Simplified Bombe-style search across rotor orders and window settings."""
 
-    Core search is exhaustive only when the plugboard is disabled. The
-    Bombe-inspired method tests ONE guessed plugboard partner for a letter in
-    the menu and propagates deductions; it does NOT search every still-unknown
-    plugboard connection. Therefore 'stops' are *partial* hypotheses.
-    """
-    def __init__(self, ciphertext: str, crib: str):
-        self._ciphertext = normalize(ciphertext)
-        self._crib = normalize(crib)
-        if not self._crib:
-            raise ValueError('Crib must contain at least one letter')
-
-    @property
-    def ciphertext(self) -> str:
-        return self._ciphertext
+    def __init__(self, rotor_names=("I", "II", "III")):
+        """Initialize the simulator with available rotor names."""
+        if not isinstance(rotor_names, (tuple, list)) or len(rotor_names) < 3:
+            raise ValueError("At least three rotor names are required")
+        if len(set(rotor_names)) != len(rotor_names):
+            raise ValueError("Rotor names must be distinct")
+        for name in rotor_names:
+            if name not in ROTOR_SPECS:
+                raise ValueError(f"Unknown rotor: {name}")
+        self._rotor_names = tuple(rotor_names)
 
     @property
-    def crib(self) -> str:
-        return self._crib
+    def rotor_names(self):
+        """Tuple of rotor names searched by this simulator."""
+        return self._rotor_names
 
-    def alignments(self) -> list[int]:
-        return crib_alignments(self._ciphertext, self._crib)
+    def _rotor_orders(self):
+        """Yield every 3-rotor left-middle-right permutation."""
+        return permutations(self._rotor_names, 3)
 
-    def menu(self, offset: int) -> CribMenu:
-        return CribMenu(self._ciphertext, self._crib, offset)
+    def _core_tables(self, order, start_positions, length):
+        """Precompute unsteckered Enigma core permutations for each step 0..length-1."""
+        # TODO 3
+        machine = make_machine(positions=start_positions, pairs=(), order=order)
+        tables = []
+        for _ in range(length):
+            machine._step_rotors()
+            perm = []
+            for sig in range(26):
+                s = machine._right.forward(sig)
+                s = machine._middle.forward(s)
+                s = machine._left.forward(s)
+                s = machine._reflector.reflect(s)
+                s = machine._left.backward(s)
+                s = machine._middle.backward(s)
+                s = machine._right.backward(s)
+                perm.append(ALPHABET[s])
+            tables.append("".join(perm))
+        return tuple(tables)
 
-    def search_no_plugboard(self, orders=None, offsets=None, positions=None) -> list[tuple[tuple[str, str, str], str, int]]:
-        """Exhaustive exact search for a DISABLED plugboard.
+    def search_no_plugboard(self, ciphertext, crib, offset=None):
+        """Find (order, start_positions, offset) matching crib without plugboard."""
+        # TODO 4
+        cipher = _clean_letters(ciphertext)
+        plain = _clean_letters(crib)
+        if not plain or len(plain) > len(cipher):
+            raise ValueError("Invalid crib length")
 
-        Returns ALL matches as (order, initial windows, crib offset), sorted
-        in order of exploration. Candidates can be nonunique for short cribs.
+        offsets = crib_alignments(cipher, plain) if offset is None else [offset]
+        if offset is not None:
+            if not isinstance(offset, int) or isinstance(offset, bool) or not (0 <= offset <= len(cipher) - len(plain)):
+                raise ValueError("Offset out of range")
+            if any(cipher[offset + i] == plain[i] for i in range(len(plain))):
+                return []
 
-        >>> c = make_machine(positions='ABC').process_text('HELLOWORLD')
-        >>> ('I', 'II', 'III'), 'ABC', 0  # doctest: +SKIP
-        """
-        # TODO 3: Exhaustively try each allowed rotor order, three-letter
-        # starting windows, and valid crib offset using make_machine(...).
-        # Decrypt from index 0, since stepping before the crib still matters.
-        # Return ALL matches as (order_tuple, windows, offset), in exploration
-        # order, not just the first match.
-        raise NotImplementedError('TODO 3: search_no_plugboard')
+        matches = []
+        for order in self._rotor_orders():
+            for a in ALPHABET:
+                for b in ALPHABET:
+                    for c in ALPHABET:
+                        start = f"{a}{b}{c}"
+                        tables = self._core_tables(order, start, len(cipher))
+                        for off in offsets:
+                            if all(tables[off + i][ord(plain[i]) - 65] == cipher[off + i] for i in range(len(plain))):
+                                matches.append((order, start, off))
+        return matches
 
-    def propagate(self, menu: CribMenu, order: tuple[str, str, str], positions: str,
-                  test_letter: str, guessed_partner: str, max_pairs: int = 10) -> dict:
-        """Propagate one hypothesis S(test_letter)=guessed_partner across menu edges.
+    def propagate(self, menu, tables, test_letter, assumed_partner):
+        """Propagate reciprocal plugboard implications from one assumption."""
+        # TODO 5
+        raise NotImplementedError("TODO 5")
 
-        At index i, S(C_i) = R_i(S(P_i)). A deduced S(x)=y *also* requires
-        S(y)=x (reciprocal plugboard). Return partial mapping and checked-edge
-        counts; raise ValueError for contradiction or too many pairs.
-
-        An unvisited edge remains UNCHECKED; a success is a *possible* stop,
-        not proof that a complete plugboard consistent with the crib exists.
-        """
-        # TODO 5: Build rotor-only permutation tables with _core_tables.
-        # Let S be the unknown reciprocal plugboard, R_i the rotor+reflector
-        # core at absolute index i: S(C_i) = R_i(S(P_i)).
-        # Begin with S(test_letter)=guessed_partner and its reciprocal.
-        # Propagate until nothing new is learned. Contradictions must raise
-        # ValueError. Reject > max_pairs nontrivial swaps.
-        # Return partial mapping, pair list, fixed letters, and counts of
-        # checked / unresolved menu edges (see instructor specification).
-        raise NotImplementedError('TODO 5: BombeSimulator.propagate')
-
-    def run_menu(self, menu: CribMenu, order: tuple[str, str, str],
-                 positions_to_try, test_letter: str | None = None,
-                 partners: str = ALPHABET, max_pairs: int = 10) -> list[dict]:
-        """Generate partial Bombe-inspired stops for the supplied rotor candidates.
-
-        Recommended initial exercise: supply 2-5 possible initial windows, NOT
-        all 17,576. The optional partner list enables a classroom hypothesis.
-        """
-        # TODO 6: For each candidate starting window and each hypothesized
-        # partner, call propagate(). Discard contradictions and report all
-        # surviving partial hypotheses. Never claim they are complete keys.
-        raise NotImplementedError('TODO 6: BombeSimulator.run_menu')
+    def run_menu(self, menu, max_plug_pairs=10):
+        """Search all rotor orders and windows for consistent plugboard hypotheses."""
+        # TODO 6
+        raise NotImplementedError("TODO 6")
 
 
 class CandidateChecker:
-    """Verify FULL candidate configurations using the completed Phase 1 Enigma.
+    """Verify Bombe hypotheses by decrypting the full intercept with Phase 1."""
 
-    A Bombe stop usually has only PARTIAL plugboard wiring; this checker
-    requires a full hypothesized set of pairs before a conclusive crib test.
-    """
-    def __init__(self, ciphertext: str, crib: str, offset: int):
-        self.menu = CribMenu(ciphertext, crib, offset)
-        self._ciphertext = normalize(ciphertext)
+    def __init__(self, ciphertext, crib):
+        """Store normalized ciphertext and crib for verification."""
+        if not isinstance(ciphertext, str) or not isinstance(crib, str):
+            raise ValueError("Ciphertext and crib must be strings")
+        self._ciphertext = _clean_letters(ciphertext)
+        self._crib = _clean_letters(crib)
+        if not self._crib or len(self._crib) > len(self._ciphertext):
+            raise ValueError("Invalid ciphertext or crib")
 
-    def check(self, order: tuple[str, str, str], positions: str, pairs=()) -> dict:
-        # TODO 7: Build a fresh completed Phase 1 machine with ALL proposed
-        # plugboard pairs, decrypt the ciphertext, and check its crib slice.
-        # Return a dict matching the documented instructor interface.
-        raise NotImplementedError('TODO 7: CandidateChecker.check')
-
-
-def main():
-    """Run the classroom exercise after completing the TODO methods."""
-    ciphertext = 'CLLRHUOGSYSDBJNMEBPBEVSGHYBSB'
-    attack = BombeSimulator(ciphertext, 'WETTERVORHERSAGE')
-    print('Phase 2 classroom intercept (synthetic data)')
-    print('Ciphertext:', ciphertext)
-    print('Plausible alignments:', attack.alignments())
-    print('Use search_no_plugboard to recover all matching rotor positions.')
-
-
-if __name__ == '__main__':
-    main()
+    def check(self, candidate):
+        """Decrypt full ciphertext using candidate dict and verify crib match."""
+        # TODO 7
+        raise NotImplementedError("TODO 7")
